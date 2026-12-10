@@ -32,7 +32,7 @@ curl -s http://localhost:8080/health  # 健康检查
 - 健康检查：`GET http://localhost:8080/health`
 - 串稿诊断：`GET http://localhost:8080/api/diagnosis`
 
-运行内置的**端到端故事线自检**（容器内跑完整任务剧本，104 项断言）：
+运行内置的**端到端故事线自检**（容器内跑完整任务剧本，148 项断言）：
 
 ```bash
 docker compose --profile test run --rm selftest
@@ -279,6 +279,62 @@ GET  /api/repair/status
    重画完成后返回每个重画作业的终态；
 5. 其它纸张/机台（如 M2 的干净作业）完全不动。
 
+#### 修复批次回执（制版员凭回执取图）
+
+每次启用修复都会生成一个**修复批次**（`batch_id`，如 `rb-0001-0001`，前缀中的
+`0001` 是演练代次——每调用一次 `/api/reset` 代次加一）。回执的所有结论只来自
+**实际落笔台账**，不看作业自己声明的状态：
+
+- **机台暂停时不谎报完成**：若调用时 M1 处于整机暂停、两张新纸一笔未落，回执
+  `status="partial"`、`complete=false`、`timed_out=true`，每个重画作业
+  `drawn_count=0`，并在 `pending_jobs` 中列出全部待完成作业（作业号、纸号、
+  已落/总笔数、剩余笔数）。
+- **同批重复调用幂等**：同一代内重画在途时再次调用（含并发调用），复用同一个
+  批次，两份回执的 `batch_id` 与重画作业号完全一致，**全程只出一套图**（不会
+  新建第二批 redraw 纸）；回执带 `reused_existing_batch=true`。
+- **画全才算完成**：每张新纸都按原稿笔序画全（`drawn_count == total_strokes`
+  且作业 `done`）批次才转为 `status="complete"`。
+- **续画后凭原号查询**：机台恢复后续画，可直接 `GET /api/jobs/{job_id}` 凭原
+  作业号查到该作业的实际落笔记录；再次调用 enable 取同批次最新回执即转 complete。
+- **等待时限可配**：请求体可选 `"wait_timeout": 2.0`（秒，默认 20）。到时仍未
+  出齐就返回 partial 而不是无限挂起；批次本身仍在后台推进，后续调用可取到完成态。
+- **reset 中止旧批次**：等待期间调用 `POST /api/reset` 重开演练，在途批次立即
+  置 `status="aborted"` 并唤醒等待中的请求（不会傻等超时），回执标明
+  `aborted=true`、`abort_reason` 与新旧代次。
+- **作业号复用隔离**：reset 后新一轮演练的作业号从 `job-00001` 重新计数。旧批次
+  在 reset 清空前会**冻结自包含快照**（含总笔数、当时实际落笔数、纸号、笔画定义），
+  因此即使新稿复用了同一作业号，旧回执/旧批次查询也只反映旧批次的笔数（快照带
+  `stale=true` 标记），绝不引用新稿数据；新一轮的 `remediation_log` 只记本轮操作。
+
+回执字段（节选）：
+
+```json
+{
+  "ok": true,
+  "status": "partial",                 // complete / partial / active / aborted
+  "aborted": false, "complete": false, "timed_out": true,
+  "batch_id": "rb-0001-0001",
+  "generation": 1, "current_generation": 1,
+  "reused_existing_batch": false,
+  "pending_jobs": [
+    {"job_id": "job-00003", "artwork_id": "jia-001", "paper_id": "P-M1-0002",
+     "state": "queued", "drawn_count": 0, "total_strokes": 4,
+     "pending_strokes": 4}
+  ],
+  "redraw_jobs": [ /* 同 pending_jobs 的完整快照，含 complete/paper_status 等 */ ],
+  "redraw_summary": {"total_jobs": 2, "complete_jobs": 0,
+                     "pending_jobs": 2, "one_set_of_papers": 2}
+}
+```
+
+批次查询接口：
+
+| 方法 路径 | 说明 |
+| --- | --- |
+| `GET /api/repair/batches` | 全部修复批次（含 reset 前已中止批次的冻结快照） |
+| `GET /api/repair/batches/{batch_id}` | 凭批次号取单份回执（别名 `/api/repair/receipts/{id}`） |
+| `GET /api/repair/status` | 当前代次、在途批次号、本轮修复日志条数 |
+
 返回节选：
 
 ```json
@@ -299,8 +355,9 @@ GET  /api/repair/status
 }
 ```
 
-> 重复调用 `enable` 是幂等的：已 `remediated` 的废纸不会重复重画；需要干净演练请先
-> `POST /api/reset`。
+> 重复调用 `enable` 是幂等的：同一代内复用同一修复批次（同批作业号、只出一套图），
+> 已 `remediated` 的废纸不会重复重画；需要干净演练请先 `POST /api/reset`
+> （reset 会把在途批次置为 aborted，旧批次冻结快照仍可查询）。
 
 ---
 
@@ -360,7 +417,7 @@ curl -s -X POST $B/api/queues/yi/submit -H 'Content-Type: application/json' -d '
 curl -s $B/api/diagnosis | python3 -m json.tool
 ```
 
-以上剧本已由 `scripts/selftest.py` 自动化（含轮询与 104 项断言），
+以上剧本已由 `scripts/selftest.py` 自动化（含轮询与 148 项断言，第 [8] 节为修复批次回执专项），
 `docker compose --profile test run --rm selftest` 可在容器内一键核验。
 
 ---
@@ -382,6 +439,13 @@ curl -s $B/api/diagnosis | python3 -m json.tool
 | 换纸时排队旧笔画不混新图 | `paper_id+epoch+status` 屏障；旧作业 `superseded`，残留排队笔画被拦截并在 `/api/blocked` 留痕；新纸记录只含重画稿 |
 | 修复后同机并发来稿各一张干净图 | 修复模式一纸一稿；自检 D（暂停在途）+ E 并发，分别得 `P-M1-0004/0005`，记录严格只含本稿；另有 8 作业并发压测通过 |
 | 切回原模式新稿重现串笔 | `POST /api/mode original` 新装共享纸 `P-M1-0006`；A2/B2 产生新事件 `X-P-M1-0006`，首串 `(5,5)` |
+| 暂停机台后启用修复不得谎报画完 | 回执只按实际落笔快照：M1 暂停、新纸 0 落笔时 `status=partial`，`pending_jobs` 列出待完成作业，绝不报 complete |
+| 同批重画在途时重复调用只出一套图 | 修复批次 `batch_id` 幂等复用：并发/重复调用返回同批作业号、同一组 redraw 纸（12 线程并发压测仅 2 张重画纸、1 条修复日志） |
+| 每张纸按原稿画全才能报完成 | 批次完成条件：每个重画作业 `drawn_count == total_strokes` 且 `done`；笔序坐标逐笔比对 |
+| 到时未出齐标明待完成作业，续画凭原号可查 | `wait_timeout` 到时返回 partial + `pending_jobs`；续画后 `GET /api/jobs/{job_id}` 查实际落笔，再调 enable 同批次转 complete |
+| 等待中 reset 旧请求报本批已中止 | reset 立即把在途批次置 `aborted` 并唤醒等待线程；回执 `aborted=true`、区分新旧代次，不傻等超时 |
+| 新稿复用作业号不污染旧回执；修复记录只记本轮 | reset 前冻结批次自包含快照，旧批次查询带 `stale=true` 且不读新对象；`remediation_log` 每代清空、只记本轮批次 |
+| M1 暂停期间 M2 照常接稿出图 | 两台机独立调度线程/闸门；M1 gate 关闭时 M2 的丙稿作业正常完成，M1 重画作业 0 落笔 |
 | Docker Compose 启动 | `Dockerfile`（python:3.11-slim，零 pip 依赖）+ `docker-compose.yml`（健康检查 + 可选 selftest profile） |
 
 ## 七、目录结构
@@ -394,22 +458,23 @@ curl -s $B/api/diagnosis | python3 -m json.tool
 ├── README.md                    # 本文件
 ├── app/
 │   ├── __init__.py
-│   ├── engine.py               # 领域模型、调度器、落笔台账、诊断、修复/屏障
+│   ├── engine.py               # 领域模型、调度器、落笔台账、诊断、修复批次/屏障
 │   ├── api.py                  # 标准库 HTTP 路由与 JSON 协议
 │   └── server.py               # 入口（端口/信号/优雅停止）
 ├── scripts/
-│   ├── selftest.py             # 端到端故事线自检（104 项断言，标准库）
+│   ├── selftest.py             # 端到端故事线自检（148 项断言，标准库）
 │   └── verify.sh               # 单元测试 + 起服务 + 自检 一键脚本
 └── tests/
     ├── __init__.py
-    └── test_engine.py          # 引擎单元测试（6 项）
+    └── test_engine.py          # 引擎单元测试（13 项）
 ```
 
 ## 八、已执行的验证
 
-- `python3 -m unittest discover -s tests`：**6/6 通过**（串稿诊断、修复重画、屏障拦截、M2 原纸续画、切回重现、重置、末笔暂停边界）。
-- `python3 scripts/selftest.py`（对真实 HTTP 服务、默认 20ms 运笔节奏）：**104/104 断言通过**，覆盖任务书全部条款。
-- 并发压测：修复模式下 8 个作业（6 个同打 M1 的 jia/yi、2 个 M2）同时提交并伴随诊断/状态轮询：8 张纸互不相同且各含本稿 5 笔、坐标顺序全对，0 拦截、0 串稿。
+- `python3 -m unittest discover -s tests`：**13/13 通过**（串稿诊断、修复重画、屏障拦截、M2 原纸续画、切回重现、重置、末笔暂停边界；新增暂停机台 partial 回执、并发同批幂等、reset 中止、作业号复用隔离、多次 reset 历史批次、M2 暂停期出图、画全才完成 7 项回归）。
+- `python3 scripts/selftest.py`（对真实 HTTP 服务、`PLOTTER_STROKE_DELAY_MS=0`）：**148/148 断言通过**，第 [8] 节完整覆盖修复批次回执全部条款。
+- 并发压测：12 线程同时调用 `/api/repair/enable` 只产生 1 个批次、2 个重画作业、2 张 redraw 纸、1 条修复日志，全部 complete；跨两次 reset 的历史批次均保持 `aborted + stale`。
+- 修复模式下 8 个作业（6 个同打 M1 的 jia/yi、2 个 M2）同时提交并伴随诊断/状态轮询：8 张纸互不相同且各含本稿 5 笔、坐标顺序全对，0 拦截、0 串稿。
 - 服务日志无 Traceback；`docker compose config` 所需 YAML 与 Dockerfile 按 Compose v2 规范编写（本沙箱无 docker CLI，未在本机执行构建；镜像构建不执行任何 pip 安装，仅复制源码）。
 
 > 设计说明：服务状态为**进程内内存态**（模拟设备的合理选择）；`POST /api/reset` 可随时恢复初始拓扑。

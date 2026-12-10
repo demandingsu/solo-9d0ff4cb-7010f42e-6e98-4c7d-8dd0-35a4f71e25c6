@@ -374,6 +374,57 @@ class BlockedEvent:
         }
 
 
+class RemediationBatch:
+    """一次在线修复形成的"修复批次"（制版员凭批次回执取图的凭据）。
+
+    * 同一代（generation，即两次 reset 之间）内重复调用
+      ``/api/repair/enable`` 会复用同一个在途/已完成批次：
+      两份回执列出同一批重画作业号，且只出一套图。
+    * 批次保存**自包含快照**：reset 之后即使作业号被新一轮演练复用，
+      旧回执/旧批次也只引用自己创建时的快照，绝不会读到新稿的笔数。
+    * reset 会把在途批次置为 ``aborted``（本批已中止）并立即唤醒等待者。
+    """
+
+    def __init__(self, batch_id: str, generation: int):
+        self.batch_id = batch_id
+        self.generation = generation
+        # active（重画在途；回执可能因等待超时呈现 partial）
+        # / complete（每张新纸都按原稿画全）
+        # / aborted（被 reset 中止）
+        self.state = "active"
+        self.created_at = now_iso()
+        self.updated_at = self.created_at
+        self.finished_at: Optional[str] = None
+        self.abort_reason: Optional[str] = None
+        self.event = threading.Event()
+        # 处置计划（纯 dict 快照，不持有 Job/Paper 活对象）
+        self.scrapped_papers: List[Dict[str, Any]] = []
+        self.superseded_jobs: List[Dict[str, Any]] = []
+        self.redraw_jobs: List[Dict[str, Any]] = []
+        self.remediation_log_entry: Dict[str, Any] = {}
+
+    @property
+    def terminal(self) -> bool:
+        # 注意：partial 只是"等待时限内未出齐"的回执状态，批次本身仍为 active，
+        # 续画完成后会转 complete，因此不计入终态。
+        return self.state in ("complete", "aborted")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "batch_id": self.batch_id,
+            "generation": self.generation,
+            "state": self.state,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "finished_at": self.finished_at,
+            "abort_reason": self.abort_reason,
+            "scrapped_papers": self.scrapped_papers,
+            "cancelled_or_superseded_jobs": self.superseded_jobs,
+            "redraw_jobs": self.redraw_jobs,
+            "remediation": self.remediation_log_entry,
+        }
+
+
 # --------------------------------------------------------------------------- #
 # 引擎
 # --------------------------------------------------------------------------- #
@@ -403,6 +454,9 @@ class Engine:
         self.blocked: List[BlockedEvent] = []
         self.events: deque = deque(maxlen=500)
         self.remediation_log: List[Dict[str, Any]] = []
+        # 修复批次台账：batch_id -> RemediationBatch（含跨 reset 保留的旧批次快照）
+        self.remediation_batches: Dict[str, RemediationBatch] = {}
+        self._batch_seq = 0
 
         self._record_seq = 0
         self._blocked_seq = 0
@@ -424,6 +478,26 @@ class Engine:
     def _seed_locked(self) -> None:
         """初始拓扑：两台绘图仪；M1 上两个队列（同一台机 -> 同一共享纸），
         M2 上一个队列（对照机）。"""
+        # 演练重开：上一代仍在途的修复批次立即中止，并唤醒所有凭回执等待者。
+        # 旧批次对象保留在 remediation_batches 中作为自包含快照，
+        # 但不再引用新一轮演练里复用作业号产生的任何新对象。
+        for batch in self.remediation_batches.values():
+            if batch.generation >= self.generation:
+                continue  # 当代批次不受影响（理论上 reset 时不应存在）
+            if batch.state == "active":
+                # 先按当前（仍存活的）台账冻结最后一份实际落笔快照
+                self._freeze_batch_snapshot_locked(batch)
+                batch.state = "aborted"
+                batch.abort_reason = "reset: 演练重开，本批修复已中止"
+                batch.finished_at = now_iso()
+                batch.updated_at = batch.finished_at
+                batch.event.set()
+                self._log("remediation_aborted", {
+                    "batch_id": batch.batch_id,
+                    "generation": batch.generation,
+                    "reason": batch.abort_reason,
+                })
+
         self.machines.clear()
         self.queues.clear()
         self.papers.clear()
@@ -432,11 +506,13 @@ class Engine:
         self.records.clear()
         self.blocked.clear()
         self.events.clear()
+        # 新一轮演练的修复记录只记本轮操作：上一代批次不进新的修复日志
         self.remediation_log.clear()
         self._record_seq = 0
         self._blocked_seq = 0
         self._job_seq = 0
         self._art_seq = 0
+        self._batch_seq = 0
         self._paper_seq = {"M1": 0, "M2": 0}
         self.mode = "original"
         self.generation += 1
@@ -884,6 +960,13 @@ class Engine:
             "paper_id": paper.id if paper else None,
             "records": job.drawn_count,
         })
+        self._touch_active_batch_locked()
+
+    def _touch_active_batch_locked(self) -> None:
+        """重画作业有落笔/收尾时，推进当前代在途修复批次的快照与状态。"""
+        for batch in self.remediation_batches.values():
+            if batch.generation == self.generation and batch.state == "active":
+                self._refresh_batch_locked(batch)
 
     def _attempt_stroke(self, machine_id: str, job_id: str,
                        stroke_index: int) -> None:
@@ -1124,7 +1207,12 @@ class Engine:
                 "ok": True,
                 "mode": self.mode,
                 "repaired": self.mode == "repaired",
+                "generation": self.generation,
                 "remediation_runs": len(self.remediation_log),
+                "active_batch_id": next(
+                    (b.batch_id for b in self.remediation_batches.values()
+                     if b.generation == self.generation and b.state == "active"),
+                    None),
                 "last_remediation": self.remediation_log[-1]
                 if self.remediation_log else None,
                 "scrapped_papers": [
@@ -1134,81 +1222,345 @@ class Engine:
                 "blocked_stroke_count": len(self.blocked),
             }
 
+    # ------------------------------------------------------------------ #
+    # 修复批次（回执取图凭据）
+    # ------------------------------------------------------------------ #
+
+    def _new_batch_id_locked(self) -> str:
+        self._batch_seq += 1
+        return f"rb-{self.generation:04d}-{self._batch_seq:04d}"
+
+    def _snapshot_redraw_job_locked(
+            self, item: Dict[str, Any],
+            batch_generation: int) -> Dict[str, Any]:
+        """只依据**实际落笔记录**快照一个重画作业的真实状态。
+
+        前置：调用方已确认当前仍是批次所在代（``self.generation
+        == batch_generation``）且作业对象仍在；跨代场景走
+        :meth:`_redraw_snapshot_fallback`，保证 reset 后复用作业号
+        也不会读到新稿的笔数。
+        """
+        job = self.jobs[item["job_id"]]
+        paper = self.papers.get(job.paper_id)
+        total = item["stroke_count"]
+        # 实际落笔数只从台账统计，杜绝"没落笔却报画完"
+        actual_drawn = sum(1 for r in self.records if r.job_id == job.id)
+        complete = actual_drawn >= total and job.state == "done"
+        return {
+            "job_id": item["job_id"],
+            "artwork_id": item["artwork_id"],
+            "queue_name": item["queue_name"],
+            "machine_id": item["machine_id"],
+            "paper_id": item["paper_id"],
+            "generation": batch_generation,
+            "total_strokes": total,
+            "state": job.state,
+            "drawn_count": actual_drawn,
+            "blocked_count": job.blocked_count,
+            "paper_status": paper.status if paper else "unknown",
+            "complete": complete,
+            "pending_strokes": max(0, total - actual_drawn),
+        }
+
+    def _redraw_snapshot_fallback(self, item: Dict[str, Any],
+                                  batch: "RemediationBatch") -> Dict[str, Any]:
+        """跨代（reset 后）构造旧批次作业的自包含快照，不触碰新一轮对象。
+
+        数据全部来自批次创建时冻结的处置计划（``item``）与批次内最后一份
+        快照（``batch.redraw_jobs``）；因此即使新一轮演练复用了同一作业号，
+        旧回执也不可能引用到新稿的笔数或状态。
+        """
+        prev = next((j for j in batch.redraw_jobs
+                     if j["job_id"] == item["job_id"]), None)
+        total = int(item["stroke_count"])
+        drawn = int(prev["drawn_count"]) if prev else 0
+        return {
+            "job_id": item["job_id"],
+            "artwork_id": item["artwork_id"],
+            "queue_name": item["queue_name"],
+            "machine_id": item["machine_id"],
+            "paper_id": item["paper_id"],
+            "generation": batch.generation,
+            "total_strokes": total,
+            "state": prev["state"] if prev else "unknown",
+            "drawn_count": drawn,
+            "blocked_count": prev.get("blocked_count", 0) if prev else 0,
+            "paper_status": prev.get("paper_status", "unknown") if prev
+            else "unknown",
+            "complete": False,
+            "pending_strokes": max(0, total - drawn),
+            "stale": True,
+            "note": "该作业属于已中止的旧批次；作业号若被新稿复用，"
+                    "本快照仍只反映旧批次当时的实际落笔。",
+        }
+
+    def _freeze_batch_snapshot_locked(self, batch: "RemediationBatch") -> None:
+        """reset 清空前，把在途批次当前快照冻结为后续跨代回落的唯一数据源。"""
+        frozen: List[Dict[str, Any]] = []
+        for item in batch.remediation_log_entry.get("redraw_items", []):
+            job = self.jobs.get(item["job_id"])
+            if job is None:
+                # 已无法读到活对象：保留上一份快照
+                prev = next((j for j in batch.redraw_jobs
+                             if j["job_id"] == item["job_id"]), None)
+                frozen.append(dict(prev) if prev else
+                              self._redraw_snapshot_fallback(item, batch))
+                continue
+            actual_drawn = sum(1 for r in self.records
+                               if r.job_id == job.id)
+            paper = self.papers.get(job.paper_id)
+            frozen.append({
+                "job_id": item["job_id"],
+                "artwork_id": item["artwork_id"],
+                "queue_name": item["queue_name"],
+                "machine_id": item["machine_id"],
+                "paper_id": item["paper_id"],
+                "generation": batch.generation,
+                "total_strokes": int(item["stroke_count"]),
+                "state": job.state,
+                "drawn_count": actual_drawn,
+                "blocked_count": job.blocked_count,
+                "paper_status": paper.status if paper else "unknown",
+                "complete": False,
+                "pending_strokes": max(0, int(item["stroke_count"])
+                                       - actual_drawn),
+            })
+        batch.redraw_jobs = frozen
+
+    def _refresh_batch_locked(self, batch: "RemediationBatch") -> None:
+        """按当前实际落笔台账刷新批次内每个重画作业的快照与批次状态。"""
+        # 跨代批次（经历一次或多次 reset）：只返回冻结快照并统一标 stale，
+        # 绝不触碰新一轮演练里可能复用了同作业号的活对象。
+        if batch.state == "aborted" or batch.generation != self.generation:
+            if batch.state != "aborted":
+                batch.state = "aborted"
+                batch.abort_reason = batch.abort_reason or \
+                    "reset: 演练已重开，本批修复属于旧代"
+                batch.finished_at = batch.finished_at or now_iso()
+                batch.event.set()
+            for snap in batch.redraw_jobs:
+                snap["stale"] = True
+            return
+        refreshed: List[Dict[str, Any]] = []
+        all_complete = True
+        for item in batch.remediation_log_entry.get("redraw_items", []):
+            snap = self._snapshot_redraw_job_locked(item, batch.generation)
+            refreshed.append(snap)
+            if not snap.get("complete"):
+                all_complete = False
+        batch.redraw_jobs = refreshed
+        batch.updated_at = now_iso()
+        if all_complete:
+            # 本批重画全部画全（含无串稿可处置的空批次）才能报完成
+            batch.state = "complete"
+            batch.finished_at = now_iso()
+            batch.event.set()
+
+    def _batch_receipt_locked(self, batch: "RemediationBatch",
+                              timed_out: bool = False) -> Dict[str, Any]:
+        """构造修复回执（制版员取图凭据）；所有结论只来自实际落笔快照。"""
+        self._refresh_batch_locked(batch)
+        aborted = batch.state == "aborted"
+        redraws = batch.redraw_jobs
+        pending = [
+            {
+                "job_id": j["job_id"],
+                "artwork_id": j["artwork_id"],
+                "paper_id": j["paper_id"],
+                "state": j.get("state"),
+                "drawn_count": j.get("drawn_count", 0),
+                "total_strokes": j["total_strokes"],
+                "pending_strokes": j.get("pending_strokes",
+                                         j["total_strokes"]),
+            }
+            for j in redraws if not j.get("complete")
+        ]
+        complete_count = sum(1 for j in redraws if j.get("complete"))
+        all_complete = len(pending) == 0
+
+        if aborted:
+            status = "aborted"
+            message = ("本批修复已中止：等待期间演练被 /api/reset 重开；"
+                       "旧回执作业号不再有效，请在新一轮重新提交修复。")
+        elif all_complete:
+            status = "complete"
+            message = ("修复已在线启用：串稿纸标废，涉事图稿已在新纸上按原笔序"
+                       "完整重画（每张纸笔数均与实际落笔台账核对一致）；"
+                       "干净图稿留在原纸续画；旧排队笔画由换纸屏障拦截。")
+        elif timed_out:
+            status = "partial"
+            message = ("等待时限内重画未出齐：回执列出仍待完成的作业；"
+                       "续画后可凭原作业号在 /api/jobs/{job_id} 查到实际落笔，"
+                       "或再次调用 /api/repair/enable 取同批次最新回执。")
+        else:
+            # 在途但本调用未要求等待 / 未超时：给当前实际落笔快照，不预判完成
+            status = "active"
+            message = "本批重画仍在进行，以下为截至当前的实际落笔快照。"
+
+        return {
+            "ok": True,
+            "status": status,
+            "aborted": aborted,
+            "complete": all_complete and not aborted,
+            "timed_out": timed_out and not aborted and not all_complete,
+            "mode": self.mode if self.generation == batch.generation else None,
+            "generation": batch.generation,
+            "current_generation": self.generation,
+            "batch_id": batch.batch_id,
+            "message": message,
+            "scrapped_papers": batch.scrapped_papers,
+            "cancelled_or_superseded_jobs": batch.superseded_jobs,
+            "redraw_jobs": redraws,
+            "pending_jobs": pending,
+            "redraw_summary": {
+                "total_jobs": len(redraws),
+                "complete_jobs": complete_count,
+                "pending_jobs": len(pending),
+                "one_set_of_papers": len({j["paper_id"] for j in redraws}),
+            },
+            "barrier": {
+                "blocked_stroke_events": len(self.blocked)
+                if self.generation == batch.generation else
+                sum(j.get("blocked_count", 0) for j in redraws),
+                "note": "旧作业换纸前仍在排队的笔画被 epoch/纸张状态屏障拦截，未写入任何新纸。",
+            },
+            "machines_continue": {
+                mid: {
+                    "machine_id": mid,
+                    "state": m.state,
+                    "gate_open": m.gate.is_set(),
+                } for mid, m in self.machines.items()
+            } if self.generation == batch.generation else {},
+        }
+
     def enable_repair(self, wait_redraw: bool = True,
                       wait_timeout: float = 20.0) -> Dict[str, Any]:
         """在线启用修复：热切换隔离模式，并对所有未处置串稿纸执行修复。
 
-        整个过程不停止 HTTP 服务与调度线程；本方法在锁内完成处置计划，
-        锁外等待重画作业完成（HTTP 线程模型保证其它请求同时被接单）。
+        批次语义（任务书）：
+          * 同一代内重复调用幂等：复用在途/已完成的修复批次，
+            两份回执列出同一批重画作业号，全程只出一套图；
+          * 回执只按**实际落笔记录**报告：两张新纸没落笔就不会报画完，
+            到等待时限仍没出齐时标明哪些作业待完成；
+          * 等待期间 /api/reset 重开演练：在途批次立即置 aborted，
+            本请求返回"本批已中止"，旧批次快照不引用新一轮复用作业号的笔数；
+          * 整个过程不停止 HTTP 服务与调度线程，另一台机照常接稿出图。
         """
         with self.cond:
             previous_mode = self.mode
             self.mode = "repaired"
-            plan = self._build_remediation_locked()
-            self._log("repair_enabled", {
-                "previous_mode": previous_mode,
-                "scrapped": [p["paper_id"] for p in plan["scrapped_papers"]],
-                "redraws": [j["job_id"] for j in plan["redraw_jobs"]],
-            })
+            gen = self.generation
+
+            # 1) 批次复用规则（任务书：同批在途时重复调用 -> 同一批作业号、
+            #    只出一套图）：
+            #    a. 当前代存在**在途**批次 -> 复用，绝不生成第二套图；
+            #    b. 无在途批次且没有新的未处置串稿纸 -> 回最近一个批次的回执
+            #       （不新建空批次、不追加修复日志）；
+            #    c. 出现新的未处置串稿纸 -> 开新批次处置。
+            active_batch = next(
+                (b for b in self.remediation_batches.values()
+                 if b.generation == gen and b.state == "active"), None)
+            if active_batch is not None:
+                batch = active_batch
+                reused = True
+                self._log("repair_enable_reused_batch", {
+                    "batch_id": batch.batch_id, "state": batch.state})
+            else:
+                pending_incidents = [
+                    inc for inc in self.diagnose_locked()
+                    if not (self.papers.get(inc["paper_id"])
+                            and self.papers[inc["paper_id"]].remediated)
+                ]
+                last_batch = next(
+                    (b for b in reversed(list(
+                        self.remediation_batches.values()))
+                     if b.generation == gen), None)
+                if not pending_incidents and last_batch is not None:
+                    batch = last_batch
+                    reused = True
+                    self._log("repair_enable_reused_batch", {
+                        "batch_id": batch.batch_id, "state": batch.state})
+                else:
+                    batch = self._create_remediation_batch_locked(gen)
+                    reused = False
+                    self._log("repair_enabled", {
+                        "previous_mode": previous_mode,
+                        "batch_id": batch.batch_id,
+                        "scrapped": [p["paper_id"]
+                                     for p in batch.scrapped_papers],
+                        "redraws": [j["job_id"] for j in
+                                    batch.remediation_log_entry.get(
+                                        "redraw_items", [])],
+                    })
             self.cond.notify_all()
 
-        redraw_events = []
-        with self.cond:
-            for item in plan["redraw_jobs"]:
-                job = self.jobs.get(item["job_id"])
-                if job is not None:
-                    redraw_events.append(job.done_event)
+        # 2) 锁外等待重画推进；reset 会 set 事件并把批次置 aborted
+        timed_out = False
+        if wait_redraw and batch.state == "active":
+            deadline = time.monotonic() + max(0.0, wait_timeout)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                if batch.event.wait(timeout=min(0.2, remaining)):
+                    break
+                with self.cond:
+                    if self.generation != gen or batch.state != "active":
+                        break
 
-        if wait_redraw:
-            deadline = time.monotonic() + wait_timeout
-            for ev in redraw_events:
-                remaining = max(0.1, deadline - time.monotonic())
-                ev.wait(timeout=remaining)
-
         with self.cond:
-            redraw_final = []
-            for item in plan["redraw_jobs"]:
-                job = self.jobs.get(item["job_id"])
-                redraw_final.append({
-                    "job_id": item["job_id"],
-                    "artwork_id": item["artwork_id"],
-                    "queue_name": item["queue_name"],
-                    "machine_id": item["machine_id"],
-                    "paper_id": item["paper_id"],
-                    "state": job.state if job else "missing",
-                    "drawn_count": job.drawn_count if job else 0,
-                    "total_strokes": len(job.strokes) if job else 0,
-                    "blocked_count": job.blocked_count if job else 0,
-                })
-            blocked_total = len(self.blocked)
-            result = {
-                "ok": True,
-                "mode": "repaired",
-                "previous_mode": previous_mode,
-                "message": ("修复已在线启用：串稿纸标废，涉事图稿已在新纸上按原笔序"
-                            "完整重画；干净图稿留在原纸续画；旧排队笔画由换纸屏障拦截。"),
-                "scrapped_papers": plan["scrapped_papers"],
-                "cancelled_or_superseded_jobs": plan["superseded_jobs"],
-                "redraw_jobs": redraw_final,
-                "barrier": {
-                    "blocked_stroke_events": blocked_total,
-                    "note": "旧作业换纸前仍在排队的笔画被 epoch/纸张状态屏障拦截，未写入任何新纸。",
-                },
-                "machines_continue": {
-                    mid: {
-                        "machine_id": mid,
-                        "state": m.state,
-                        "gate_open": m.gate.is_set(),
-                    } for mid, m in self.machines.items()
-                },
-            }
-            self.remediation_log.append({
-                "at": now_iso(),
-                "scrapped_papers": [p["paper_id"]
-                                    for p in plan["scrapped_papers"]],
-                "redraw_jobs": [j["job_id"] for j in plan["redraw_jobs"]],
-            })
-            return result
+            # 复用在途批次：只有本调用确实耗尽等待时限才给 partial；
+            # 不等待（wait_redraw=False）时给 active 快照。
+            report_timeout = timed_out or (
+                reused and wait_redraw and batch.state == "active")
+            receipt = self._batch_receipt_locked(
+                batch, timed_out=report_timeout)
+            receipt["previous_mode"] = previous_mode
+            receipt["reused_existing_batch"] = reused
+            # partial 是等待时限导致的回执状态；批次本身仍可在续画后转 complete
+            if batch.state == "active" and receipt["status"] == "partial":
+                self._log("repair_wait_timeout", {
+                    "batch_id": batch.batch_id,
+                    "pending": [j["job_id"] for j in receipt["pending_jobs"]]})
+            return receipt
+
+    def _create_remediation_batch_locked(
+            self, generation: int) -> "RemediationBatch":
+        """在锁内完成一次修复的全部处置计划，并登记批次与本轮修复日志。"""
+        plan = self._build_remediation_locked()
+        batch = RemediationBatch(
+            batch_id=self._new_batch_id_locked(), generation=generation)
+        batch.scrapped_papers = plan["scrapped_papers"]
+        batch.superseded_jobs = plan["superseded_jobs"]
+        batch.remediation_log_entry = {
+            "at": now_iso(),
+            "batch_id": batch.batch_id,
+            "generation": generation,
+            "scrapped_papers": [p["paper_id"] for p in plan["scrapped_papers"]],
+            "redraw_items": plan["redraw_jobs"],
+            "redraw_jobs": [j["job_id"] for j in plan["redraw_jobs"]],
+        }
+        self.remediation_log.append(batch.remediation_log_entry)
+        self.remediation_batches[batch.batch_id] = batch
+        self._refresh_batch_locked(batch)
+        return batch
+
+    def list_remediation_batches(self) -> List[Dict[str, Any]]:
+        with self.cond:
+            out = []
+            for b in sorted(self.remediation_batches.values(),
+                            key=lambda x: (x.generation, x.created_at)):
+                self._refresh_batch_locked(b)
+                out.append(b.to_dict())
+            return out
+
+    def get_remediation_batch(self, batch_id: str) -> Dict[str, Any]:
+        with self.cond:
+            batch = self.remediation_batches.get(batch_id)
+            if batch is None:
+                raise KeyError(f"修复批次 {batch_id!r} 不存在")
+            return self._batch_receipt_locked(batch)
 
     def _build_remediation_locked(self) -> Dict[str, Any]:
         incidents = self.diagnose_locked()
@@ -1298,7 +1650,9 @@ class Engine:
                     "queue_name": queue_name,
                     "machine_id": machine_id,
                     "paper_id": new_paper.id,
+                    # 自包含：批次快照在 reset 后不得依赖任何存活对象
                     "stroke_count": len(art.strokes),
+                    "strokes": [s.to_dict() for s in art.strokes],
                 })
                 self._log("redraw_enqueued", {
                     "job_id": new_job.id, "artwork_id": aid,

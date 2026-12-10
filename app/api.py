@@ -53,8 +53,10 @@ CATALOG: Dict[str, Any] = {
         {"method": "GET", "path": "/api/blocked", "query": "job_id/paper_id", "desc": "换纸屏障拦截的旧排队笔画"},
         {"method": "GET", "path": "/api/artworks", "desc": "图稿清单"},
         {"method": "GET", "path": "/api/diagnosis", "desc": "串稿诊断：机号、纸号、涉及图稿、首处串笔位置（别名 /api/diagnose /api/diagnostics /api/incidents）"},
-        {"method": "GET", "path": "/api/repair/status", "desc": "修复状态与已废纸张"},
-        {"method": "POST", "path": "/api/repair/enable", "desc": "在线启用修复：热切换隔离模式 + 标废串稿纸 + 新纸原序重画（别名 /api/repair/on）"},
+        {"method": "GET", "path": "/api/repair/status", "desc": "修复状态、当前代与在途修复批次"},
+        {"method": "GET", "path": "/api/repair/batches", "desc": "全部修复批次回执（含 reset 前已中止批次的自包含快照）"},
+        {"method": "GET", "path": "/api/repair/batches/{batch_id}", "desc": "凭批次号取单份修复回执（实际落笔快照、待完成作业）"},
+        {"method": "POST", "path": "/api/repair/enable", "desc": "在线启用修复：热切换隔离模式 + 标废串稿纸 + 新纸原序重画；同代重复调用幂等（同一批作业号、只出一套图）；回执只按实际落笔报告，未出齐列 pending_jobs，reset 后旧批次报 aborted（别名 /api/repair/on）"},
         {"method": "POST", "path": "/api/repair/disable", "desc": "切回原模式并换新共享纸（别名 /api/repair/off）"},
         {"method": "POST", "path": "/api/mode", "body": {"mode": "original|repaired"}, "desc": "切换模式；repaired 等价于启用修复"},
         {"method": "POST", "path": "/api/reset", "desc": "重置为初始拓扑（测试用）"},
@@ -225,6 +227,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             if path in ("/api/repair/status", "/api/repair"):
                 self._send_json(200, e.repair_status())
                 return
+            if path in ("/api/repair/batches", "/api/repair/batch",
+                        "/api/remediations", "/api/repair/receipts"):
+                self._send_json(200, {"ok": True,
+                                      "batches": e.list_remediation_batches()})
+                return
+            m = re.fullmatch(
+                r"/api/repair/(?:batches|batch|receipts|remediations)/([^/]+)",
+                path)
+            if m:
+                self._send_json(200, e.get_remediation_batch(m.group(1)))
+                return
             if path == "/api/events":
                 with e.cond:
                     events = list(e.events)[-int(q.get("limit", "100")):]
@@ -342,7 +355,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._send_json(200, result)
                 return
             if path in ("/api/repair/enable", "/api/repair/on"):
-                result = e.enable_repair()
+                timeout_raw = body.get("wait_timeout", body.get("timeout"))
+                wait_timeout = float(timeout_raw) if timeout_raw is not None \
+                    else 20.0
+                if wait_timeout < 0:
+                    raise ValueError("wait_timeout 必须是非负秒数")
+                result = e.enable_repair(wait_timeout=wait_timeout)
                 self._send_json(200, result)
                 return
             if path == "/api/repair":

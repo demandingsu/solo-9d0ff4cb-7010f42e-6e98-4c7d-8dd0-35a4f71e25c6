@@ -10,6 +10,8 @@
      旧排队笔画被换纸屏障拦截；M2 上干净的丙稿留在原纸续画完成
   5. 修复后同机并发来稿 D/E 各得一张干净图（一纸一稿、笔序完整）
   6. 切回原模式，用全新图稿 A2/B2 在新共享纸上重现串笔（新事件、新纸号）
+  7. 修复批次回执：暂停机台不谎报完成、同批重复调用只出一套图、
+     reset 中止在途批次、作业号复用不污染旧回执、M1 暂停期 M2 照常出图
 
 用法：
     python3 scripts/selftest.py [--base-url http://127.0.0.1:8080]
@@ -505,6 +507,164 @@ def main() -> int:
     rpt.eq(st, 200, "终态健康检查 200")
     rpt.check(health.get("uptime_s", 0) >= 0, "服务进程持续运行（热切换无重启）",
               health.get("uptime_s"))
+
+    # ------------------------------------------------------------------ #
+    # 8. 修复批次回执：暂停机台谎报、同批幂等、reset 中止、作业号复用隔离
+    # ------------------------------------------------------------------ #
+    print("[8] 修复批次回执：只认真实落笔；同批只出一套图；reset 中止旧批次")
+    st, _ = c.call("POST", "/api/reset", {})
+    rpt.eq(st, 200, "再次 reset 开新演练")
+
+    # 8.1 新串稿后整机暂停 M1：两张重画新纸都不可能落笔
+    st, da = c.call("POST", "/api/queues/jia/submit", {
+        "artwork_id": "rb-A", "pause_after": 1,
+        "strokes": [[0, 0, 10, 0], [10, 0, 10, 10],
+                    [10, 10, 0, 10], [0, 10, 0, 0]]})
+    job_a_rb = da["job"]["job_id"]
+    c.wait_job_state(job_a_rb, ("paused",))
+    st, db = c.call("POST", "/api/queues/yi/submit", {
+        "artwork_id": "rb-B", "pause_after": 0,
+        "strokes": [[2, 2, 4, 2], [4, 2, 4, 4]]})
+    job_b_rb = db["job"]["job_id"]
+    c.wait_job_state(job_b_rb, ("paused",))
+    st, _ = c.call("POST", "/api/machines/M1/pause", {})
+    rpt.eq(st, 200, "整机暂停 M1")
+
+    st, partial = c.call("POST", "/api/repair/enable",
+                         {"wait_timeout": 2.0}, timeout=10)
+    rpt.eq(st, 200, "暂停态启用修复仍 200（不重启进程）")
+    rpt.eq(partial.get("status"), "partial",
+           "新纸没落笔不得报完成 -> status=partial", partial.get("status"))
+    rpt.check(partial.get("complete") is False, "回执 complete=false")
+    rpt.check(partial.get("timed_out") is True, "回执标明等待超时")
+    rpt.check(len(partial.get("redraw_jobs", [])) == 2, "两张新纸各一个重画作业")
+    rpt.check(all(j.get("drawn_count") == 0 and j.get("complete") is False
+                  for j in partial["redraw_jobs"]),
+              "两张新纸实际落笔均为 0，无谎报",
+              [(j["job_id"], j["drawn_count"]) for j in partial["redraw_jobs"]])
+    pending_ids = {j["job_id"] for j in partial.get("pending_jobs", [])}
+    redraw_ids = {j["job_id"] for j in partial["redraw_jobs"]}
+    rpt.eq(pending_ids, redraw_ids, "回执列出全部待完成作业号")
+    batch_id = partial["batch_id"]
+    rpt.check(bool(batch_id), "回执带修复批次号", batch_id)
+
+    # 8.2 同批在途时再次调用：同一批作业号、同一批次号、只出一套图
+    st, again = c.call("POST", "/api/repair/enable",
+                       {"wait_timeout": 2.0}, timeout=10)
+    rpt.eq(st, 200, "同批在途重复调用 200")
+    rpt.eq(again.get("batch_id"), batch_id, "复用同一修复批次号")
+    rpt.check(again.get("reused_existing_batch") is True, "标记为复用在途批次")
+    rpt.eq({j["job_id"] for j in again.get("redraw_jobs", [])}, redraw_ids,
+           "两份回执列出同一批重画作业号")
+    st, papers = c.call("GET", "/api/papers")
+    redraw_paper_ids = {p["paper_id"] for p in papers["papers"]
+                        if p["kind"] == "redraw"}
+    rpt.eq(len(redraw_paper_ids), 2, "全程只出一套重画纸（2 张）",
+           sorted(redraw_paper_ids))
+
+    # 8.3 批次查询接口可取同一回执
+    st, batch_view = c.call("GET", f"/api/repair/batches/{batch_id}")
+    rpt.eq(st, 200, "GET /api/repair/batches/{id} 可取批次回执")
+    rpt.eq({j["job_id"] for j in batch_view.get("redraw_jobs", [])},
+           redraw_ids, "批次查询返回同一批作业号")
+    st, batch_list = c.call("GET", "/api/repair/batches")
+    rpt.eq(st, 200, "GET /api/repair/batches 批次列表 200")
+    rpt.check(any(b["batch_id"] == batch_id
+                  for b in batch_list.get("batches", [])),
+              "批次列表包含本批次")
+
+    # 8.4 恢复 M1 后续画：凭原作业号查到实际落笔，再取回执转 complete
+    st, _ = c.call("POST", "/api/machines/M1/resume", {})
+    rpt.eq(st, 200, "恢复 M1 调度")
+    for jid in redraw_ids:
+        done = c.wait_job_state(jid, ("done",), timeout=10)
+        rpt.eq(done["drawn_count"], done["total_strokes"],
+               f"续画后 {jid} 实际落笔数=原稿总笔数")
+        st, detail = c.call("GET", f"/api/jobs/{jid}")
+        rpt.eq(len(detail["job"]["records"]), detail["job"]["total_strokes"],
+               f"凭原作业号 {jid} 查到全部实际落笔记录")
+    st, completed = c.call("POST", "/api/repair/enable",
+                           {"wait_timeout": 5.0}, timeout=10)
+    rpt.eq(completed.get("status"), "complete", "画全后同批次回执转 complete")
+    rpt.eq(completed.get("batch_id"), batch_id, "完成回执仍是同一批次号")
+    rpt.check(all(j.get("complete") and
+                  j.get("drawn_count") == j.get("total_strokes")
+                  for j in completed["redraw_jobs"]),
+              "每张纸按原稿画全才报完成")
+    st, papers = c.call("GET", "/api/papers")
+    rpt.eq(len({p["paper_id"] for p in papers["papers"]
+                if p["kind"] == "redraw"}), 2,
+           "完成后仍只有一套重画纸，未重复出图")
+
+    # 8.5 等待中 reset：旧在途批次立即报 aborted（需要新的在途批次）
+    st, _ = c.call("POST", "/api/reset", {})
+    st, da2 = c.call("POST", "/api/queues/jia/submit", {
+        "artwork_id": "ab-A", "pause_after": 0,
+        "strokes": [[0, 0, 1, 0], [1, 0, 1, 1]]})
+    c.wait_job_state(da2["job"]["job_id"], ("paused",))
+    st, db2 = c.call("POST", "/api/queues/yi/submit", {
+        "artwork_id": "ab-B", "pause_after": 0,
+        "strokes": [[2, 2, 3, 2]]})
+    c.wait_job_state(db2["job"]["job_id"], ("paused",))
+    st, _ = c.call("POST", "/api/machines/M1/pause", {})
+    abort_holder: Dict[str, Any] = {}
+
+    def long_repair() -> None:
+        abort_holder["resp"] = c.call(
+            "POST", "/api/repair/enable", {"wait_timeout": 12.0}, timeout=15)
+
+    th = threading.Thread(target=long_repair, daemon=True)
+    th.start()
+    time.sleep(0.3)
+    st, _ = c.call("POST", "/api/reset", {})
+    rpt.eq(st, 200, "等待中执行 /api/reset")
+    th.join(timeout=8.0)
+    rpt.check(not th.is_alive(), "reset 立即唤醒旧修复请求（不傻等超时）")
+    aborted = abort_holder.get("resp", (0, {}))[1]
+    rpt.eq(aborted.get("status"), "aborted", "旧请求回执 status=aborted")
+    rpt.check(aborted.get("aborted") is True, "旧请求标明本批已中止")
+    rpt.check(aborted.get("generation") != aborted.get("current_generation"),
+              "回执区分旧代与当前代")
+    old_batch_id = aborted.get("batch_id")
+
+    # 8.6 作业号复用隔离：新稿占用旧作业号，旧批次快照不引用新稿笔数；
+    #     新一轮修复记录只记本轮
+    old_totals = {j["job_id"]: j["total_strokes"]
+                  for j in aborted.get("redraw_jobs", [])}
+    target_id = next(iter(old_totals))
+    reused_job = None
+    for k in range(6):
+        st, sub = c.call("POST", "/api/queues/jia/submit", {
+            "artwork_id": f"reuse-{k}", "strokes": [[0, 0, 9, 9]] * 7})
+        if sub["job"]["job_id"] == target_id:
+            reused_job = sub["job"]
+            break
+    rpt.check(reused_job is not None, "新演练复用到旧作业号（ID 序列重置）")
+    if reused_job:
+        c.wait_job_state(reused_job["job_id"], ("done",), timeout=8)
+        st, jdetail = c.call("GET", f"/api/jobs/{target_id}")
+        rpt.eq(jdetail["job"]["total_strokes"], 7,
+               "复用作业号的新稿为 7 笔（与旧稿不同）")
+    st, old_view = c.call("GET", f"/api/repair/batches/{old_batch_id}")
+    rpt.eq(st, 200, "reset 后旧批次回执仍可查询")
+    rpt.check(old_view.get("aborted") is True, "旧批次保持 aborted")
+    for j in old_view.get("redraw_jobs", []):
+        rpt.eq(j["total_strokes"], old_totals[j["job_id"]],
+               f"旧批次 {j['job_id']} 笔数不被新稿污染")
+        rpt.check(j.get("stale") is True, "旧批次作业快照标记 stale")
+    st, status = c.call("GET", "/api/repair/status")
+    rpt.eq(status.get("remediation_runs"), 0,
+           "新一轮修复日志只记本轮（旧轮记录已清空）")
+
+    # 8.7 M1 暂停期间 M2 照常接稿出图
+    st, _ = c.call("POST", "/api/machines/M1/pause", {})
+    st, mc = c.call("POST", "/api/queues/bing/submit", {
+        "artwork_id": "rb-M2", "strokes": [[0, 0, 1, 0], [1, 0, 1, 1]]})
+    m2_job = mc["job"]["job_id"]
+    m2_done = c.wait_job_state(m2_job, ("done",), timeout=8)
+    rpt.eq(m2_done["state"], "done", "M1 暂停期间 M2 照常出图完成")
+    rpt.check(m2_done["paper_id"].startswith("P-M2-"), "M2 作业落在 M2 纸张")
+    st, _ = c.call("POST", "/api/machines/M1/resume", {})
 
     # ------------------------------------------------------------------ #
     # 汇总
